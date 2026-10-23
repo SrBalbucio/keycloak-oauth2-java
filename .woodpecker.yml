@@ -1,0 +1,8 @@
+when:
+  - event: [push, pull_request]
+
+steps:
+  - name: verify
+    image: maven:3.9-eclipse-temurin-8
+    commands:
+      - mvn -B verify
