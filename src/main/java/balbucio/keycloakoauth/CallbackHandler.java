@@ -1,27 +1,18 @@
 package balbucio.keycloakoauth;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import okhttp3.FormBody;
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.Response;
 import org.jetbrains.annotations.Nullable;
-
-import java.io.IOException;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Handles the OAuth2 callback: validates state, exchanges the authorization code for tokens
  * via the Keycloak token endpoint, and returns a success or error page.
+ *
+ * @deprecated since 2.0.0; use {@link KeycloakClient} ({@code login()} or
+ * {@code beginLogin()}/{@code completeLogin()}), which owns the loopback server.
+ * Removal planned for 3.0.0.
  */
+@Deprecated
 public class CallbackHandler {
-
-    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-    private static final OkHttpClient HTTP_CLIENT = new OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .build();
 
     private final KeycloakAuthProvider provider;
 
@@ -32,95 +23,84 @@ public class CallbackHandler {
     /**
      * Handles GET /callback. Query params: code, state (on success) or error, error_description (on error).
      * Exchanges code for tokens and returns a result containing the HTML page and, on success, the tokens.
+     *
+     * @deprecated use {@link KeycloakClient#completeLogin(LoginFlow)}
      */
+    @Deprecated
     public CallbackResult handleCallback(String code, String state, String error, String errorDescription) {
         KeycloakAuthConfig config = provider.getConfig();
 
         if (error != null) {
-            String html = buildErrorPage(error, errorDescription != null ? errorDescription : "");
+            String html = CallbackServer.errorPage(error, errorDescription != null ? errorDescription : "");
             return CallbackResult.error(error, errorDescription, html);
         }
 
         if (code == null || code.isEmpty() || state == null || state.isEmpty()) {
-            String html = buildErrorPage("invalid_request", "Missing code or state parameter.");
+            String html = CallbackServer.errorPage("invalid_request", "Missing code or state parameter.");
             return CallbackResult.error("invalid_request", "Missing code or state parameter.", html);
         }
 
         String codeVerifier = provider.consumeCodeVerifierForState(state);
         if (codeVerifier == null) {
-            String html = buildErrorPage("invalid_state", "Unknown or already used state. Please start the login again.");
+            String html = CallbackServer.errorPage("invalid_state", "Unknown or already used state. Please start the login again.");
             return CallbackResult.error("invalid_state", "Unknown or already used state. Please start the login again.", html);
         }
 
         try {
-            String tokenResponseBody = exchangeCodeForTokens(config, code, codeVerifier);
-            JsonNode json = OBJECT_MAPPER.readTree(tokenResponseBody);
-            // devMode was removed in 2.0.0 (it dumped raw token JSON into the page).
+            TokenData tokens = provider.getClient().exchangeCodeAt(code, codeVerifier, config.getRedirectUri());
+            JsonNode json = tokenJson(tokens);
             String html = buildSuccessPage(null);
             return CallbackResult.success(json, html);
-        } catch (IOException e) {
-            String html = buildErrorPage("token_exchange_failed", e.getMessage());
+        } catch (KeycloakException e) {
+            String html = CallbackServer.errorPage("token_exchange_failed", e.getMessage());
             return CallbackResult.error("token_exchange_failed", e.getMessage(), html);
         }
     }
 
-    private String exchangeCodeForTokens(KeycloakAuthConfig config, String code, String codeVerifier) throws IOException {
-        FormBody form = new FormBody.Builder()
-                .add("grant_type", "authorization_code")
-                .add("code", code)
-                .add("redirect_uri", config.getRedirectUri())
-                .add("client_id", config.getClientId())
-                .add("code_verifier", codeVerifier)
-                .build();
-
-        Request request = new Request.Builder()
-                .url(config.getTokenEndpoint())
-                .post(form)
-                .addHeader("Content-Type", "application/x-www-form-urlencoded")
-                .build();
-
-        Response response = HTTP_CLIENT.newCall(request).execute();
-        okhttp3.ResponseBody responseBody = response.body();
-        if (!response.isSuccessful()) {
-            String body = responseBody != null ? responseBody.string() : "";
-            throw new IOException("Token request failed: " + response.code() + " " + body);
+    private static JsonNode tokenJson(TokenData tokens) throws KeycloakException {
+        try {
+            com.fasterxml.jackson.databind.node.ObjectNode node = JsonSupport.MAPPER.createObjectNode();
+            node.put("access_token", tokens.getAccessToken());
+            if (tokens.getRefreshToken() != null) {
+                node.put("refresh_token", tokens.getRefreshToken());
+            }
+            if (tokens.getIdToken() != null) {
+                node.put("id_token", tokens.getIdToken());
+            }
+            if (tokens.getExpiresIn() != null) {
+                node.put("expires_in", tokens.getExpiresIn());
+            }
+            if (tokens.getRefreshExpiresIn() != null) {
+                node.put("refresh_expires_in", tokens.getRefreshExpiresIn());
+            }
+            if (tokens.getTokenType() != null) {
+                node.put("token_type", tokens.getTokenType());
+            }
+            if (tokens.getScope() != null) {
+                node.put("scope", tokens.getScope());
+            }
+            if (tokens.getSessionState() != null) {
+                node.put("session_state", tokens.getSessionState());
+            }
+            return node;
+        } catch (Exception e) {
+            throw new KeycloakException("resposta de token inválida: " + e.getMessage(), e);
         }
-        if (responseBody == null) {
-            throw new IOException("Empty token response");
-        }
-        return responseBody.string();
     }
 
     private static String buildSuccessPage(@Nullable JsonNode json) {
+        // devMode was removed in 2.0.0: tokens are never rendered into the page.
+        if (json == null) {
+            return CallbackServer.successPage();
+        }
         StringBuilder html = new StringBuilder();
         html.append("<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Login successful</title></head><body>");
         html.append("<h1>Login successful</h1>");
         html.append("<p>You can close this page.</p>");
-
-        if (json != null) {
-            html.append("<pre style=\"background:#f5f5f5;padding:1em;overflow:auto;\">");
-            html.append(escapeHtml(json.toString()));
-            html.append("</pre>");
-        }
-
+        html.append("<pre style=\"background:#f5f5f5;padding:1em;overflow:auto;\">");
+        html.append(CallbackServer.escapeHtml(json.toString()));
+        html.append("</pre>");
         html.append("</body></html>");
         return html.toString();
-    }
-
-    private static String buildErrorPage(String error, String description) {
-        StringBuilder html = new StringBuilder();
-        html.append("<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Login error</title></head><body>");
-        html.append("<h1>Login error</h1>");
-        html.append("<p><strong>").append(escapeHtml(error)).append("</strong></p>");
-        if (description != null && !description.isEmpty()) {
-            html.append("<p>").append(escapeHtml(description)).append("</p>");
-        }
-        html.append("</body></html>");
-        return html.toString();
-    }
-
-    private static String escapeHtml(String s) {
-        if (s == null) return "";
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
     }
 }

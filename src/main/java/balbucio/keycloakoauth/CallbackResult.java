@@ -7,7 +7,11 @@ import lombok.Value;
 /**
  * Result of handling the OAuth2 callback: contains the HTML page to return to the client
  * and, on success, the tokens from the token exchange (raw and parsed).
+ *
+ * @deprecated since 2.0.0; use {@link KeycloakClient#completeLogin(LoginFlow)} returning
+ * {@link Session}. Removal planned for 3.0.0.
  */
+@Deprecated
 @Value
 public class CallbackResult {
 
