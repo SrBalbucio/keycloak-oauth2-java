@@ -4,9 +4,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import lombok.Value;
 import org.jetbrains.annotations.Nullable;
 
+import java.time.Instant;
+
 /**
  * Parsed token response from the OAuth2/OpenID Connect token endpoint.
  * Contains the main fields returned by Keycloak (and standard OAuth2).
+ * The library never persists tokens: keep them wherever fits the application
+ * (on desktop, the OS secure storage).
  */
 @Value
 public class TokenData {
@@ -38,7 +42,15 @@ public class TokenData {
     @Nullable
     String scope;
 
-    /** Parsed ID token claims (sub, iss, aud, exp, preferred_username, etc.). Null if no id_token or parse failed. */
+    /** Keycloak {@code session_state} (opaque); may be null. */
+    @Nullable
+    String sessionState;
+
+    /** Estimated expiration instant of the access token ({@code now + expiresIn}); null when unknown. */
+    @Nullable
+    Instant expiresAt;
+
+    /** Parsed ID token claims. Null if no id_token or the claims could not be decoded. */
     @Nullable
     IdTokenData idTokenData;
 
@@ -53,29 +65,42 @@ public class TokenData {
         if (node == null || node.isNull() || !node.has("access_token")) {
             return null;
         }
-        String idTokenRaw = textOrNull(node, "id_token");
+        String idTokenRaw = JsonSupport.textOrNull(node, "id_token");
+        Integer expiresIn = JsonSupport.intOrNull(node, "expires_in");
+        Instant expiresAt = expiresIn != null ? Instant.now().plusSeconds(expiresIn.longValue()) : null;
+        IdTokenData claims = null;
+        if (idTokenRaw != null) {
+            try {
+                claims = IdTokenData.fromJwt(idTokenRaw);
+            } catch (InvalidIdTokenException ignored) {
+                // decoding is best-effort here; the client validates explicitly when enabled
+            }
+        }
         return new TokenData(
                 node.get("access_token").asText(),
-                textOrNull(node, "refresh_token"),
+                JsonSupport.textOrNull(node, "refresh_token"),
                 idTokenRaw,
-                intOrNull(node, "expires_in"),
-                intOrNull(node, "refresh_expires_in"),
-                textOrNull(node, "token_type"),
-                textOrNull(node, "scope"),
-                IdTokenData.fromJwt(idTokenRaw)
-        );
+                expiresIn,
+                JsonSupport.intOrNull(node, "refresh_expires_in"),
+                JsonSupport.textOrNull(node, "token_type"),
+                JsonSupport.textOrNull(node, "scope"),
+                JsonSupport.textOrNull(node, "session_state"),
+                expiresAt,
+                claims);
     }
 
-    private static String textOrNull(JsonNode node, String field) {
-        JsonNode n = node.get(field);
-        return (n == null || n.isNull() || n.isMissingNode()) ? null : n.asText();
+    /** True when the estimated access token expiration has passed. */
+    public boolean expired() {
+        return expiresAt != null && !expiresAt.isAfter(Instant.now());
     }
 
-    private static Integer intOrNull(JsonNode node, String field) {
-        JsonNode n = node.get(field);
-        if (n == null || n.isNull() || n.isMissingNode()) {
+    /** Remaining estimated lifetime of the access token in seconds; null when unknown. */
+    @Nullable
+    public Long timeLeftSeconds() {
+        if (expiresAt == null) {
             return null;
         }
-        return n.isNumber() ? n.intValue() : null;
+        long seconds = java.time.Duration.between(Instant.now(), expiresAt).getSeconds();
+        return Math.max(0L, seconds);
     }
 }

@@ -55,7 +55,8 @@ public class CallbackHandler {
         try {
             String tokenResponseBody = exchangeCodeForTokens(config, code, codeVerifier);
             JsonNode json = OBJECT_MAPPER.readTree(tokenResponseBody);
-            String html = buildSuccessPage(config.isDevMode() ? json : null);
+            // devMode was removed in 2.0.0 (it dumped raw token JSON into the page).
+            String html = buildSuccessPage(null);
             return CallbackResult.success(json, html);
         } catch (IOException e) {
             String html = buildErrorPage("token_exchange_failed", e.getMessage());
